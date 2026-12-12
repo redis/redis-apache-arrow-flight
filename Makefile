@@ -121,3 +121,16 @@ test-shared-snapshot:
 .PHONY: test-companion-contract
 test-companion-contract:
 	python3 scripts/run-integration.py -- python3 -m pytest -v tests/integrations/test_companion_contract.py
+
+.PHONY: module module-benchmark
+
+# Build a Linux Redis module for Docker's target architecture.
+module:
+	docker build -f Dockerfile.module --target module --output type=local,dest=bin .
+
+BENCH_REPS ?= 3
+BENCH_TIME ?= 20x
+
+module-benchmark:
+	docker build -f Dockerfile.module --target benchmark -t redis-flight-module-bench .
+	docker run --rm --network none redis-flight-module-bench $(BENCH_REPS) $(BENCH_TIME)

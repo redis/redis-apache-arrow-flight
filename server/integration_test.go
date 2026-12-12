@@ -844,7 +844,7 @@ func putListGeneration(t testing.TB, rdb goredis.UniversalClient, prefix, name s
 		t.Fatal(err)
 	}
 	m.Updated = time.Now().UTC()
-	if _, err := d.commit(ctx, rdb, keys, m); err != nil {
+	if _, err := d.commit(ctx, networkDatasetStore{client: rdb}, keys, m); err != nil {
 		t.Fatal(err)
 	}
 	return m

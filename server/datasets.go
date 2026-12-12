@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -86,7 +85,8 @@ func pageLen(largest int64) int64 {
 }
 
 type datasets struct {
-	tenants *tenantCache
+	acquire func(context.Context) (datasetStore, func(), error)
+	metrics *metrics
 	prefix  string
 	ttl     time.Duration
 	// endpointBatches, if set, is the number of batches per endpoint.
@@ -212,8 +212,8 @@ func parseMeta(name string, h map[string]string) (datasetMeta, bool) {
 	return m, true
 }
 
-func (d *datasets) readMeta(ctx context.Context, rdb goredis.UniversalClient, name string) (datasetMeta, error) {
-	h, err := rdb.HGetAll(ctx, d.keys(name).meta).Result()
+func (d *datasets) readMeta(ctx context.Context, rdb datasetStore, name string) (datasetMeta, error) {
+	h, err := rdb.hash(ctx, d.keys(name).meta)
 	if err != nil {
 		return datasetMeta{}, toStatus(err)
 	}
@@ -244,12 +244,12 @@ func (d *datasets) GetFlightInfo(ctx context.Context, desc *flight.FlightDescrip
 	if err != nil {
 		return nil, err
 	}
-	t, done, err := d.tenants.acquire(ctx)
+	store, done, err := d.acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer done()
-	m, err := d.readMeta(ctx, t.rdb, name)
+	m, err := d.readMeta(ctx, store, name)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +270,7 @@ func (d *datasets) GetSchema(ctx context.Context, desc *flight.FlightDescriptor)
 // flushBatches batches or about flushBytes, keeping the upload's expiry on
 // the key.
 type genWriter struct {
-	rdb     goredis.UniversalClient
+	rdb     datasetStore
 	key     string
 	pending []any // field, value, …
 	batches int
@@ -297,11 +297,7 @@ func (w *genWriter) flush(ctx context.Context) error {
 	if len(w.pending) == 0 {
 		return nil
 	}
-	_, err := w.rdb.Pipelined(ctx, func(p goredis.Pipeliner) error {
-		p.HSet(ctx, w.key, w.pending...)
-		p.PExpire(ctx, w.key, uploadTTL)
-		return nil
-	})
+	err := w.rdb.writePage(ctx, w.key, w.pending)
 	w.pending, w.batches, w.size = w.pending[:0], 0, 0
 	return err
 }
@@ -389,7 +385,7 @@ func assemble(schema *arrow.Schema, vals []string, mem memory.Allocator) (rec ar
 //	KEYS: meta, new generation, seq, old generation (or the new one again)
 //	ARGV: expected gen, new gen, schema, rows, batches, bytes, updated (unix ms),
 //	      grace (ms), ttl (ms, 0 for none)
-var commitScript = goredis.NewScript(`
+var commitScript = newDatasetScript(`
 local cur = redis.call('HGET', KEYS[1], 'gen') or ''
 if cur ~= ARGV[1] then return 0 end
 if cur ~= '' and tonumber(cur) >= tonumber(ARGV[2]) then
@@ -412,7 +408,7 @@ return 1
 // so generation numbers never repeat (an old ticket can't read new data).
 //
 //	KEYS: meta, generation ARGV[1]
-var dropScript = goredis.NewScript(`
+var dropScript = newDatasetScript(`
 local cur = redis.call('HGET', KEYS[1], 'gen')
 if not cur then return -1 end
 if cur ~= ARGV[1] then return 0 end
@@ -428,7 +424,7 @@ func (d *datasets) DoPut(stream flight.FlightService_DoPutServer, first *flight.
 	if err != nil {
 		return err
 	}
-	t, done, err := d.tenants.acquire(ctx)
+	store, done, err := d.acquire(ctx)
 	if err != nil {
 		return err
 	}
@@ -442,14 +438,14 @@ func (d *datasets) DoPut(stream flight.FlightService_DoPutServer, first *flight.
 	schema := rdr.Schema()
 
 	keys := d.keys(name)
-	gen, err := t.rdb.Incr(ctx, keys.seq).Result()
+	gen, err := store.incr(ctx, keys.seq)
 	if err != nil {
 		return toStatus(err)
 	}
 	m := datasetMeta{Name: name, Generation: gen, schema: flight.SerializeSchema(schema, d.alloc)}
-	w := &genWriter{rdb: t.rdb, key: keys.gen(gen)}
+	w := &genWriter{rdb: store, key: keys.gen(gen)}
 	abort := func(err error) error {
-		_ = t.rdb.Del(context.WithoutCancel(ctx), w.key).Err()
+		_ = store.del(context.WithoutCancel(ctx), w.key)
 		return err
 	}
 
@@ -501,9 +497,9 @@ func (d *datasets) DoPut(stream flight.FlightService_DoPutServer, first *flight.
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
 	defer cancel()
 	m.Updated = time.Now().UTC()
-	superseded, err := d.commit(cctx, t.rdb, keys, m)
+	superseded, err := d.commit(cctx, store, keys, m)
 	if err != nil {
-		current, cerr := d.isCurrent(cctx, t.rdb, keys, gen)
+		current, cerr := d.isCurrent(cctx, store, keys, gen)
 		switch {
 		case cerr != nil:
 			// Unknown. If it wasn't committed, the upload expiry removes it.
@@ -511,21 +507,21 @@ func (d *datasets) DoPut(stream flight.FlightService_DoPutServer, first *flight.
 		case !current:
 			// It may have been committed and then replaced already, so it
 			// expires like a replaced generation rather than at once.
-			_ = t.rdb.PExpire(cctx, w.key, replacedGrace).Err()
+			_ = store.expire(cctx, w.key, replacedGrace)
 			return err
 		}
 		// The commit went through, and only its reply was lost.
 	}
 	m.Superseded = superseded
-	d.tenants.metrics.datasetWritten(m.Rows, m.Bytes)
+	d.metrics.datasetWritten(m.Rows, m.Bytes)
 
 	res, _ := json.Marshal(m)
 	return stream.Send(&flight.PutResult{AppMetadata: res})
 }
 
 // isCurrent reports whether gen is the dataset's current generation.
-func (d *datasets) isCurrent(ctx context.Context, rdb goredis.UniversalClient, keys datasetKeys, gen int64) (bool, error) {
-	cur, err := rdb.HGet(ctx, keys.meta, "gen").Result()
+func (d *datasets) isCurrent(ctx context.Context, rdb datasetStore, keys datasetKeys, gen int64) (bool, error) {
+	cur, err := rdb.field(ctx, keys.meta, "gen")
 	if errors.Is(err, goredis.Nil) {
 		return false, nil
 	}
@@ -538,9 +534,9 @@ func (d *datasets) isCurrent(ctx context.Context, rdb goredis.UniversalClient, k
 // commit makes m's generation the dataset's current one. superseded is
 // set when a newer upload had already committed, so this one was replaced
 // at once (see commitScript).
-func (d *datasets) commit(ctx context.Context, rdb goredis.UniversalClient, keys datasetKeys, m datasetMeta) (superseded bool, err error) {
+func (d *datasets) commit(ctx context.Context, rdb datasetStore, keys datasetKeys, m datasetMeta) (superseded bool, err error) {
 	for range 10 {
-		cur, err := rdb.HGet(ctx, keys.meta, "gen").Result()
+		cur, err := rdb.field(ctx, keys.meta, "gen")
 		if err != nil && !errors.Is(err, goredis.Nil) {
 			return false, toStatus(err)
 		}
@@ -552,11 +548,11 @@ func (d *datasets) commit(ctx context.Context, rdb goredis.UniversalClient, keys
 			}
 			old = keys.gen(n)
 		}
-		res, err := commitScript.Run(ctx, rdb,
+		res, err := rdb.run(ctx, commitScript,
 			[]string{keys.meta, keys.gen(m.Generation), keys.seq, old},
 			cur, m.Generation, m.schema, m.Rows, m.Batches, m.Bytes, m.Updated.UnixMilli(),
 			replacedGrace.Milliseconds(), d.ttl.Milliseconds(),
-		).Int()
+		)
 		if err != nil {
 			return false, toStatus(err)
 		}
@@ -597,7 +593,7 @@ func (d *datasets) DoGet(tkt *flight.Ticket, stream flight.FlightService_DoGetSe
 	if err := dt.validate(); err != nil {
 		return err
 	}
-	t, done, err := d.tenants.acquire(ctx)
+	store, done, err := d.acquire(ctx)
 	if err != nil {
 		return err
 	}
@@ -605,7 +601,7 @@ func (d *datasets) DoGet(tkt *flight.Ticket, stream flight.FlightService_DoGetSe
 
 	// A dropped dataset is gone even for tickets naming a replaced
 	// generation that hasn't expired yet.
-	m, err := d.readMeta(ctx, t.rdb, dt.Dataset)
+	m, err := d.readMeta(ctx, store, dt.Dataset)
 	if err != nil {
 		return err
 	}
@@ -617,7 +613,7 @@ func (d *datasets) DoGet(tkt *flight.Ticket, stream flight.FlightService_DoGetSe
 	}
 	key := d.keys(dt.Dataset).gen(gen)
 	gone := func() error {
-		if m, err := d.readMeta(ctx, t.rdb, dt.Dataset); err != nil {
+		if m, err := d.readMeta(ctx, store, dt.Dataset); err != nil {
 			return err
 		} else if m.Generation != gen {
 			return status.Errorf(codes.Aborted,
@@ -625,9 +621,9 @@ func (d *datasets) DoGet(tkt *flight.Ticket, stream flight.FlightService_DoGetSe
 		}
 		return status.Errorf(codes.NotFound, "dataset %q generation %d not found", dt.Dataset, gen)
 	}
-	r := &datasetRead{rdb: t.rdb, key: key, dt: dt, gen: gen, gone: gone, alloc: d.alloc}
-	defer func() { d.tenants.metrics.datasetRead(r.rows, r.bytes) }()
-	head, err := t.rdb.HMGet(ctx, key, "layout", "schema", "batches").Result()
+	r := &datasetRead{rdb: store, key: key, dt: dt, gen: gen, gone: gone, alloc: d.alloc}
+	defer func() { d.metrics.datasetRead(r.rows, r.bytes) }()
+	head, err := store.fields(ctx, key, "layout", "schema", "batches")
 	switch {
 	case isWrongType(err):
 		return r.list(ctx, stream) // stored before the HASH layout
@@ -655,7 +651,7 @@ func isWrongType(err error) bool {
 
 // datasetRead is a DoGet of a generation.
 type datasetRead struct {
-	rdb   goredis.UniversalClient
+	rdb   datasetStore
 	key   string
 	dt    datasetTicket
 	gen   int64
@@ -711,7 +707,7 @@ func (r *datasetRead) columns(ctx context.Context, stream flight.FlightService_D
 				fields = append(fields, prefix+strconv.Itoa(c))
 			}
 		}
-		vals, err := r.rdb.HMGet(ctx, r.key, append(fields, "batches")...).Result()
+		vals, err := r.rdb.fields(ctx, r.key, append(fields, "batches")...)
 		if err != nil {
 			return toStatus(err)
 		}
@@ -749,7 +745,7 @@ func (r *datasetRead) columns(ctx context.Context, stream flight.FlightService_D
 
 // list uses the community implementation; see the build-profile contract.
 func (r *datasetRead) list(ctx context.Context, stream flight.FlightService_DoGetServer) error {
-	n, err := r.rdb.LLen(ctx, r.key).Result()
+	n, err := r.rdb.listLen(ctx, r.key)
 	if err != nil {
 		return toStatus(err)
 	}
@@ -809,7 +805,7 @@ func (r *datasetRead) list(ctx context.Context, stream flight.FlightService_DoGe
 				size = maxChunkBytes
 			}
 			end := min(start+pageLen(size), to)
-			vals, err := r.rdb.LRange(ctx, r.key, start, end-1).Result()
+			vals, err := r.rdb.listRange(ctx, r.key, start, end-1)
 			if err != nil {
 				return toStatus(err)
 			}
@@ -846,7 +842,7 @@ func (r *datasetRead) list(ctx context.Context, stream flight.FlightService_DoGe
 // expression, if any.
 func (d *datasets) ListFlights(criteria *flight.Criteria, stream flight.FlightService_ListFlightsServer) error {
 	ctx := stream.Context()
-	t, done, err := d.tenants.acquire(ctx)
+	store, done, err := d.acquire(ctx)
 	if err != nil {
 		return err
 	}
@@ -854,40 +850,14 @@ func (d *datasets) ListFlights(criteria *flight.Criteria, stream flight.FlightSe
 	prefix := string(criteria.GetExpression())
 	pattern := escapeGlob(d.prefix+"ds:{"+url.PathEscape(prefix)) + "*}"
 
-	var (
-		mu   sync.Mutex
-		keys []string
-	)
-	scan := func(ctx context.Context, c *goredis.Client) error {
-		it := c.Scan(ctx, 0, pattern, 1000).Iterator()
-		for it.Next(ctx) {
-			mu.Lock()
-			keys = append(keys, it.Val())
-			mu.Unlock()
-		}
-		return it.Err()
-	}
-	switch c := t.rdb.(type) {
-	case *goredis.ClusterClient:
-		err = c.ForEachMaster(ctx, scan)
-	case *goredis.Client:
-		err = scan(ctx, c)
-	default:
-		err = fmt.Errorf("unsupported Redis client %T", t.rdb)
-	}
+	keys, err := store.scan(ctx, pattern)
 	if err != nil {
 		return toStatus(err)
 	}
 	slices.Sort(keys)
 
 	for chunk := range slices.Chunk(keys, 100) {
-		cmds := make([]*goredis.MapStringStringCmd, len(chunk))
-		_, err := t.rdb.Pipelined(ctx, func(p goredis.Pipeliner) error {
-			for i, k := range chunk {
-				cmds[i] = p.HGetAll(ctx, k)
-			}
-			return nil
-		})
+		hashes, err := store.hashes(ctx, chunk)
 		if err != nil {
 			return toStatus(err)
 		}
@@ -896,7 +866,7 @@ func (d *datasets) ListFlights(criteria *flight.Criteria, stream flight.FlightSe
 			if !ok || !strings.HasPrefix(name, prefix) {
 				continue
 			}
-			m, ok := parseMeta(name, cmds[i].Val())
+			m, ok := parseMeta(name, hashes[i])
 			if !ok {
 				continue
 			}
@@ -934,7 +904,7 @@ func (d *datasets) Drop(action *flight.Action, stream flight.FlightService_DoAct
 	if name == "" {
 		return status.Errorf(codes.InvalidArgument, "%s needs the dataset's name", actionDropDataset)
 	}
-	t, done, err := d.tenants.acquire(ctx)
+	store, done, err := d.acquire(ctx)
 	if err != nil {
 		return err
 	}
@@ -942,7 +912,7 @@ func (d *datasets) Drop(action *flight.Action, stream flight.FlightService_DoAct
 	keys := d.keys(name)
 	dropped := false
 	for attempt := 0; ; attempt++ {
-		cur, err := t.rdb.HGet(ctx, keys.meta, "gen").Result()
+		cur, err := store.field(ctx, keys.meta, "gen")
 		if errors.Is(err, goredis.Nil) {
 			break
 		}
@@ -950,7 +920,7 @@ func (d *datasets) Drop(action *flight.Action, stream flight.FlightService_DoAct
 			return toStatus(err)
 		}
 		gen, _ := strconv.ParseInt(cur, 10, 64)
-		res, err := dropScript.Run(ctx, t.rdb, []string{keys.meta, keys.gen(gen)}, cur).Int()
+		res, err := store.run(ctx, dropScript, []string{keys.meta, keys.gen(gen)}, cur)
 		if err != nil {
 			return toStatus(err)
 		}
