@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +16,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	goredis "github.com/redis/go-redis/v9"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // Benchmarks of dataset uploads and reads through the server, against the
@@ -154,7 +157,9 @@ func reportRedisCost(b *testing.B, before, after redisCost, mem *peakAllocator) 
 	b.ReportMetric(float64(after.in-before.in)/n, "redis-in-B/op")
 	b.ReportMetric((after.cpu-before.cpu)*1e6/n, "redis-cpu-µs/op")
 	b.ReportMetric(float64(after.cmds-before.cmds)/n, "redis-cmds/op")
-	b.ReportMetric(float64(mem.peak.Load()), "peak-arrow-B")
+	if mem != nil {
+		b.ReportMetric(float64(mem.peak.Load()), "peak-arrow-B")
+	}
 }
 
 // drainDataset reads a ticket's stream, and returns its rows.
@@ -179,15 +184,34 @@ func drainDataset(b testing.TB, ctx context.Context, fc flight.Client, tkt []byt
 	return n
 }
 
-func benchDatasetServer(b *testing.B) (flight.Client, goredis.UniversalClient, *peakAllocator, string) {
+func externalDatasetClient(t testing.TB, addr string) flight.Client {
+	t.Helper()
+	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return flight.NewClientFromConn(conn, nil)
+}
+
+func benchDatasetServer(b *testing.B) (flight.Client, goredis.UniversalClient, *peakAllocator, string, string) {
+	b.Helper()
 	uri := redisURI(b)
-	prefix := uniqueName("it_flight_bench") + ":"
+	admin := adminClient(b, uri)
+	root := uniqueName("it_flight_bench")
+	if addr := os.Getenv("FLIGHT_BENCH_ADDR"); addr != "" {
+		var cfg Config
+		cfg.setDefaults()
+		pattern := cfg.KeyPrefix + "ds:{" + root + "%2F*"
+		b.Cleanup(func() { deleteKeys(admin, keysMatching(b, admin, pattern)) })
+		return externalDatasetClient(b, addr), admin, nil, root, cfg.KeyPrefix
+	}
+	prefix := root + ":"
 	mem := &peakAllocator{Allocator: memory.DefaultAllocator}
 	cfg := Config{RedisURI: uri, KeyPrefix: prefix, Allocator: mem}
 	fc := newClients(b, cfg).fl
-	admin := adminClient(b, uri)
 	b.Cleanup(func() { deleteKeys(admin, keysMatching(b, admin, prefix+"*")) })
-	return fc, admin, mem, prefix
+	return fc, admin, mem, root, prefix
 }
 
 // datasetBenchmarkInput adds the issue #27 small10 layout: the same num10
@@ -208,7 +232,7 @@ func datasetBenchmarkInput(b *testing.B, name string) (arrow.RecordBatch, []arro
 
 func reportDatasetStorage(b *testing.B, admin goredis.UniversalClient, prefix, name string, m datasetMeta, input []arrow.RecordBatch) {
 	b.Helper()
-	key := (&datasets{prefix: prefix}).keys("bench/" + name).gen(m.Generation)
+	key := (&datasets{prefix: prefix}).keys(name).gen(m.Generation)
 	n, err := admin.MemoryUsage(context.Background(), key, 0).Result()
 	if err != nil {
 		b.Fatal(err)
@@ -224,16 +248,19 @@ func reportDatasetStorage(b *testing.B, admin goredis.UniversalClient, prefix, n
 }
 
 func BenchmarkDatasetWrite(b *testing.B) {
-	fc, admin, mem, prefix := benchDatasetServer(b)
+	fc, admin, mem, root, prefix := benchDatasetServer(b)
 	ctx := context.Background()
 	for _, name := range []string{"num10", "mixed10", "small10"} {
 		rec, parts := datasetBenchmarkInput(b, name)
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
-			desc := &flight.FlightDescriptor{Type: flight.DescriptorPATH, Path: []string{"bench", name}}
-			mem.peak.Store(mem.cur.Load())
+			desc := &flight.FlightDescriptor{Type: flight.DescriptorPATH, Path: []string{root, name}}
+			if mem != nil {
+				mem.peak.Store(mem.cur.Load())
+			}
 			before := readRedisCost(b, admin)
 			var m datasetMeta
+			b.ResetTimer()
 			for range b.N {
 				var err error
 				if m, err = tryPutDataset(ctx, fc, desc, rec.Schema(), parts...); err != nil {
@@ -244,7 +271,7 @@ func BenchmarkDatasetWrite(b *testing.B) {
 				// with grace-period copies (50 x ~12 MiB per input otherwise).
 				b.StopTimer()
 				if m.Generation > 1 {
-					old := (&datasets{prefix: prefix}).keys("bench/" + name).gen(m.Generation - 1)
+					old := (&datasets{prefix: prefix}).keys(root + "/" + name).gen(m.Generation - 1)
 					if err := admin.Del(ctx, old).Err(); err != nil {
 						b.Fatal(err)
 					}
@@ -253,17 +280,17 @@ func BenchmarkDatasetWrite(b *testing.B) {
 			}
 			b.StopTimer()
 			reportRedisCost(b, before, readRedisCost(b, admin), mem)
-			reportDatasetStorage(b, admin, prefix, name, m, parts)
+			reportDatasetStorage(b, admin, prefix, root+"/"+name, m, parts)
 		})
 	}
 }
 
 func BenchmarkDatasetRead(b *testing.B) {
-	fc, admin, mem, prefix := benchDatasetServer(b)
+	fc, admin, mem, root, prefix := benchDatasetServer(b)
 	ctx := context.Background()
 	for _, name := range []string{"num10", "mixed10", "small10"} {
 		rec, parts := datasetBenchmarkInput(b, name)
-		desc := &flight.FlightDescriptor{Type: flight.DescriptorPATH, Path: []string{"bench", name}}
+		desc := &flight.FlightDescriptor{Type: flight.DescriptorPATH, Path: []string{root, name}}
 		m, err := tryPutDataset(ctx, fc, desc, rec.Schema(), parts...)
 		if err != nil {
 			b.Fatal(err)
@@ -272,11 +299,14 @@ func BenchmarkDatasetRead(b *testing.B) {
 			name    string
 			columns []string
 		}{{"all", nil}, {"1col", []string{"i0"}}} {
-			tkt, _ := json.Marshal(datasetTicket{Dataset: "bench/" + name, Columns: read.columns})
+			tkt, _ := json.Marshal(datasetTicket{Dataset: root + "/" + name, Columns: read.columns})
 			b.Run(name+"/"+read.name, func(b *testing.B) {
 				b.ReportAllocs()
-				mem.peak.Store(mem.cur.Load())
+				if mem != nil {
+					mem.peak.Store(mem.cur.Load())
+				}
 				before := readRedisCost(b, admin)
+				b.ResetTimer()
 				for range b.N {
 					if n := drainDataset(b, ctx, fc, tkt); n != rec.NumRows() {
 						b.Fatalf("read %d rows, want %d", n, rec.NumRows())
@@ -284,7 +314,7 @@ func BenchmarkDatasetRead(b *testing.B) {
 				}
 				b.StopTimer()
 				reportRedisCost(b, before, readRedisCost(b, admin), mem)
-				reportDatasetStorage(b, admin, prefix, name, m, parts)
+				reportDatasetStorage(b, admin, prefix, root+"/"+name, m, parts)
 			})
 		}
 	}

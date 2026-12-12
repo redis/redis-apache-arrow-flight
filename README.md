@@ -25,6 +25,8 @@ for SQL; 4× QPF is recommended for concurrent query performance.
 - [Data tools](#data-tools)
 - [Documentation](#documentation)
 
+For the experimental in-process dataset service, see the [Redis module prototype](module/README.md).
+
 ## Choose an interface
 
 | | Flight SQL | Flight datasets |

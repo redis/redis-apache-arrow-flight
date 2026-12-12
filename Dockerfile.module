@@ -1,0 +1,25 @@
+# syntax=docker/dockerfile:1
+FROM golang:1.27.4-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+RUN curl -fsSL https://raw.githubusercontent.com/redis/redis/8.6.2/src/redismodule.h -o /tmp/redismodule.h \
+    && echo 'b0dc13de3ee8480ef022d67d8008f25404df9adadf56b49eb5fc404dad039922  /tmp/redismodule.h' | sha256sum -c
+COPY . .
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=1 CGO_CFLAGS=-I/tmp go build -trimpath -tags redisflightmodule -buildmode=c-shared \
+    -o /out/redis-flight-module.so ./cmd/redis-flight-module \
+    && chmod +x /out/redis-flight-module.so
+
+FROM scratch AS module
+COPY --from=build /out/redis-flight-module.so /redis-flight-module.so
+
+FROM build AS benchmark-build
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -o /out/redis-flight-server ./cmd/redis-flight-server \
+    && CGO_ENABLED=0 go test -c -trimpath -o /out/dataset-bench ./server
+
+FROM redis:8.6.2 AS benchmark
+COPY --from=benchmark-build /out/redis-flight-module.so /out/redis-flight-server /out/dataset-bench /bench/
+COPY module/benchmark.sh /bench/
+ENTRYPOINT ["/bin/sh", "/bench/benchmark.sh"]

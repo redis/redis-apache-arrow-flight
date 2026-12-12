@@ -23,6 +23,14 @@ type router struct {
 	ds  *datasets
 }
 
+// A dataset-only listener uses the base server's Unimplemented handlers.
+func (r *router) sqlServer() flight.FlightServer {
+	if r.sql == nil {
+		return &r.BaseFlightServer
+	}
+	return r.sql
+}
+
 func isDataset(desc *flight.FlightDescriptor) bool {
 	return desc != nil && desc.Type == flight.DescriptorPATH
 }
@@ -37,7 +45,7 @@ func (r *router) GetFlightInfo(ctx context.Context, desc *flight.FlightDescripto
 	if isDataset(desc) {
 		return r.ds.GetFlightInfo(ctx, desc)
 	}
-	return r.sql.GetFlightInfo(ctx, desc)
+	return r.sqlServer().GetFlightInfo(ctx, desc)
 }
 
 func (r *router) PollFlightInfo(ctx context.Context, desc *flight.FlightDescriptor) (*flight.PollInfo, error) {
@@ -56,7 +64,7 @@ func (r *router) PollFlightInfo(ctx context.Context, desc *flight.FlightDescript
 		// the client to poll again ("if unset, the query is complete").
 		return &flight.PollInfo{Info: info}, nil
 	}
-	return r.sql.PollFlightInfo(ctx, desc)
+	return r.sqlServer().PollFlightInfo(ctx, desc)
 }
 
 func (r *router) GetSchema(ctx context.Context, desc *flight.FlightDescriptor) (*flight.SchemaResult, error) {
@@ -69,7 +77,7 @@ func (r *router) GetSchema(ctx context.Context, desc *flight.FlightDescriptor) (
 	if isDataset(desc) {
 		return r.ds.GetSchema(ctx, desc)
 	}
-	return r.sql.GetSchema(ctx, desc)
+	return r.sqlServer().GetSchema(ctx, desc)
 }
 
 func (r *router) DoGet(tkt *flight.Ticket, stream flight.FlightService_DoGetServer) error {
@@ -87,7 +95,7 @@ func (r *router) DoGet(tkt *flight.Ticket, stream flight.FlightService_DoGetServ
 	handoffs := &recordHandoffs{}
 	ctx = context.WithValue(ctx, handoffKey{}, handoffs)
 	defer handoffs.releaseAll()
-	err := r.sql.DoGet(tkt, &cancelOnSendError{FlightService_DoGetServer: stream, ctx: ctx, cancel: cancel})
+	err := r.sqlServer().DoGet(tkt, &cancelOnSendError{FlightService_DoGetServer: stream, ctx: ctx, cancel: cancel})
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		// The Flight SQL server returns the context's error as it is,
 		// which gRPC would report as Unknown.
@@ -138,7 +146,7 @@ func (r *router) DoPut(stream flight.FlightService_DoPutServer) error {
 		}
 		return r.ds.DoPut(stream, first)
 	}
-	return r.sql.DoPut(&replayStream{FlightService_DoPutServer: stream, first: first})
+	return r.sqlServer().DoPut(&replayStream{FlightService_DoPutServer: stream, first: first})
 }
 
 func (r *router) ListFlights(criteria *flight.Criteria, stream flight.FlightService_ListFlightsServer) error {
@@ -165,12 +173,14 @@ func (r *router) DoAction(action *flight.Action, stream flight.FlightService_DoA
 	if action.GetType() == actionDropDataset {
 		return r.ds.Drop(action, stream)
 	}
-	return r.sql.DoAction(action, stream)
+	return r.sqlServer().DoAction(action, stream)
 }
 
 func (r *router) ListActions(e *flight.Empty, stream flight.FlightService_ListActionsServer) error {
-	if err := r.sql.ListActions(e, stream); err != nil {
-		return err
+	if r.sql != nil {
+		if err := r.sql.ListActions(e, stream); err != nil {
+			return err
+		}
 	}
 	return stream.Send(&flight.ActionType{
 		Type:        actionDropDataset,

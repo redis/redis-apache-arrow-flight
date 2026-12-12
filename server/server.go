@@ -101,7 +101,14 @@ func New(cfg Config) (*Server, error) {
 	m.watch(tenants, sessions, sql.results, health)
 	drain, stopDrain := context.WithCancel(context.Background())
 	middleware = append(middleware, flight.ServerMiddleware{Stream: healthDrain(drain)})
-	r := &router{sql: flightsql.NewFlightServerWithAllocator(sql, cfg.Allocator), ds: &datasets{tenants: tenants, prefix: cfg.KeyPrefix, ttl: cfg.DatasetTTL, endpointBatches: int64(cfg.DatasetEndpointBatches), alloc: cfg.Allocator}}
+	r := &router{
+		sql: flightsql.NewFlightServerWithAllocator(sql, cfg.Allocator),
+		ds: &datasets{acquire: tenants.acquireDatasets, metrics: m, prefix: cfg.KeyPrefix, ttl: cfg.DatasetTTL,
+			endpointBatches: int64(cfg.DatasetEndpointBatches), alloc: cfg.Allocator},
+	}
+	// The gRPC server is built as flight.NewServerWithMiddleware would, but
+	// kept, so Shutdown can Stop it. (Its interceptors for a
+	// BaseFlightServer auth handler do nothing here: the router has none.)
 	var unary []grpc.UnaryServerInterceptor
 	var stream []grpc.StreamServerInterceptor
 	for _, m := range middleware {
