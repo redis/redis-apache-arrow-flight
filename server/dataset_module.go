@@ -29,12 +29,11 @@ func ServeModuleDatasets(lis net.Listener, call DatasetRedisCall, readHash Datas
 	cfg := Config{}
 	cfg.setDefaults()
 	m := newMetrics()
-	logger := skipHealth(logMiddleware(cfg.Logger, m))
 	recovery := recoverMiddleware(cfg.Logger)
 	gs := grpc.NewServer(
 		grpc.MaxRecvMsgSize(cfg.MaxMsgSize),
-		grpc.ChainUnaryInterceptor(logger.Unary, recovery.Unary),
-		grpc.ChainStreamInterceptor(logger.Stream, recovery.Stream),
+		grpc.UnaryInterceptor(recovery.Unary),
+		grpc.StreamInterceptor(recovery.Stream),
 	)
 	store := moduleDatasetStore{call: call, readHash: readHash}
 	flight.RegisterFlightServiceServer(gs, &router{ds: &datasets{

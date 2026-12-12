@@ -21,7 +21,7 @@ func TestExternalFlightDatasets(t *testing.T) {
 	if addr == "" {
 		t.Skip("set FLIGHT_BENCH_ADDR to test an external dataset server")
 	}
-	admin := adminClient(t, redisURI(t))
+	admin := adminClient(t, externalDatasetRedisURI(t))
 	fc := externalDatasetClient(t, addr)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -186,7 +188,8 @@ func drainDataset(b testing.TB, ctx context.Context, fc flight.Client, tkt []byt
 
 func externalDatasetClient(t testing.TB, addr string) flight.Client {
 	t.Helper()
-	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.WaitForReady(true)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,18 +197,31 @@ func externalDatasetClient(t testing.TB, addr string) flight.Client {
 	return flight.NewClientFromConn(conn, nil)
 }
 
+// The Docker harness owns its loopback Redis fixture. The regular integration
+// suite still uses its independently qualified Enterprise fixture.
+func externalDatasetRedisURI(t testing.TB) string {
+	t.Helper()
+	raw := os.Getenv("REDIS_URI")
+	uri, err := url.Parse(raw)
+	if err != nil || uri.Scheme != "redis" || !net.ParseIP(uri.Hostname()).IsLoopback() {
+		t.Fatal("the external dataset benchmark needs a redis:// loopback fixture")
+	}
+	return raw
+}
+
 func benchDatasetServer(b *testing.B) (flight.Client, goredis.UniversalClient, *peakAllocator, string, string) {
 	b.Helper()
-	uri := redisURI(b)
-	admin := adminClient(b, uri)
 	root := uniqueName("it_flight_bench")
 	if addr := os.Getenv("FLIGHT_BENCH_ADDR"); addr != "" {
+		admin := adminClient(b, externalDatasetRedisURI(b))
 		var cfg Config
 		cfg.setDefaults()
 		pattern := cfg.KeyPrefix + "ds:{" + root + "%2F*"
 		b.Cleanup(func() { deleteKeys(admin, keysMatching(b, admin, pattern)) })
 		return externalDatasetClient(b, addr), admin, nil, root, cfg.KeyPrefix
 	}
+	uri := redisURI(b)
+	admin := adminClient(b, uri)
 	prefix := root + ":"
 	mem := &peakAllocator{Allocator: memory.DefaultAllocator}
 	cfg := Config{RedisURI: uri, KeyPrefix: prefix, Allocator: mem}

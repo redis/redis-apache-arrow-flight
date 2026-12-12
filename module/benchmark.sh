@@ -23,7 +23,7 @@ stop_servers() {
     fi
 }
 
-trap 'stop_servers; rm -rf "$scratch"' EXIT
+trap 'result=$?; if [ "$result" -ne 0 ]; then cat "$scratch"/*.log >&2; fi; stop_servers; rm -rf "$scratch"' EXIT
 trap 'exit 1' HUP INT TERM
 
 wait_for() {
@@ -51,11 +51,8 @@ run_case() {
         /bench/redis-flight-server >"$scratch/flight.log" 2>&1 &
         flight_pid=$!
     fi
-    wait_for /bench/redis-flight-server -healthcheck
     printf '\nmode=%s trial=%s\n' "$mode" "$trial"
-    if [ "$trial" -eq 1 ]; then
-        FLIGHT_EXPECT_MODULE="$mode" /bench/dataset-bench -test.run '^TestExternalFlightDatasets$'
-    fi
+    FLIGHT_EXPECT_MODULE="$mode" /bench/dataset-bench -test.run '^TestExternalFlightDatasets$'
     /bench/dataset-bench -test.run '^$' -test.bench '^BenchmarkDataset' -test.benchtime "$duration"
     stop_servers
 }
